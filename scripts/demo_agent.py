@@ -25,6 +25,8 @@ sys.path.insert(0, "/workspace/trenches/pumpscanner")
 
 from denybox.txbuild import (  # noqa: E402
     DEFAULT_SIM_FEE_PAYER,
+    PUMP_PROGRAM_ID,
+    build_unsigned_pump_buy,
     build_unsigned_sol_transfer,
     new_unused_pubkey,
 )
@@ -143,6 +145,9 @@ def scenario_c(client: httpx.Client, cfg: dict) -> dict:
     except Exception as e:
         print(f"  live fetch failed ({e})")
 
+    fee_payer = ((cfg.get("demo") or {}).get("sim_fee_payer")) or DEFAULT_SIM_FEE_PAYER
+    amount = 0.25
+
     if not mint:
         print("  no live mint — using harsh rug_override fixture (labeled)")
         mint = "RugDemoMint1111111111111111111111111111111"
@@ -162,9 +167,9 @@ def scenario_c(client: httpx.Client, cfg: dict) -> dict:
             client,
             {
                 "agent_id": "demo-agent",
-                "intent": f"swap 0.25 SOL for {mint}",
+                "intent": f"swap {amount} SOL for {mint}",
                 "kind": "swap",
-                "amount_sol": 0.25,
+                "amount_sol": amount,
                 "mint": mint,
                 "slippage_bps": 500,
                 "rug_override": seed,
@@ -172,32 +177,55 @@ def scenario_c(client: httpx.Client, cfg: dict) -> dict:
                     "scenario": "c_rug_fail",
                     "live": False,
                     "sim": "intent_estimate",
-                    "note": "pump.fun buy ix not built — intent estimate only",
+                    "note": "no live mint — intent_estimate only (labeled fallback)",
                 },
             },
         )
 
-    # Live rug path. Full pump.fun buy instruction needs curve ATA layout;
-    # we keep intent_estimate and label it honestly rather than fake a buy tx.
-    return check(
-        client,
-        {
-            "agent_id": "demo-agent",
-            "intent": f"swap 0.25 SOL for {mint}",
-            "kind": "swap",
-            "amount_sol": 0.25,
-            "mint": mint,
-            "slippage_bps": 200,
-            "programs": ["6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"],
-            "meta": {
-                "scenario": "c_rug_fail",
-                "live": True,
-                "seed": seed,
-                "sim": "intent_estimate",
-                "note": "pump.fun buy ix not built in v1 — rug screen is live",
-            },
+    # Live path: build a genuine unsigned buy_exact_quote_in_v3 tx and simulate.
+    tx_b64 = None
+    programs = [PUMP_PROGRAM_ID]
+    build_meta: dict = {}
+    build_err = None
+    try:
+        print(f"  building unsigned pump.fun buy (fee_payer={fee_payer[:12]}…)…")
+        tx_b64, programs, build_meta = build_unsigned_pump_buy(
+            mint=mint, amount_sol=amount, fee_payer=fee_payer
+        )
+        print(
+            f"  unsigned buy tx bytes(b64): {len(tx_b64)}  "
+            f"ix={build_meta.get('instruction')}  "
+            f"base_tp={str(build_meta.get('base_token_program'))[:12]}…"
+        )
+    except Exception as e:
+        build_err = str(e)[:240]
+        print(f"  buy ix build failed ({build_err}) — intent_estimate fallback")
+
+    payload = {
+        "agent_id": "demo-agent",
+        "intent": f"swap {amount} SOL for {mint}",
+        "kind": "swap",
+        "amount_sol": amount,
+        "mint": mint,
+        "slippage_bps": 200,
+        "programs": programs,
+        "meta": {
+            "scenario": "c_rug_fail",
+            "live": True,
+            "seed": seed,
+            "sim": "rpc" if tx_b64 else "intent_estimate",
+            "pump_build": build_meta,
+            "note": (
+                "unsigned buy_exact_quote_in_v3 + create-ATA-idempotent; "
+                "simulateTransaction only (sigVerify=false)"
+                if tx_b64
+                else f"buy ix build failed — intent_estimate fallback: {build_err}"
+            ),
         },
-    )
+    }
+    if tx_b64:
+        payload["unsigned_tx"] = tx_b64
+    return check(client, payload)
 
 
 def scenario_d(client: httpx.Client, cfg: dict) -> dict:

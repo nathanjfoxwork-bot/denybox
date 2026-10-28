@@ -61,25 +61,30 @@ def recipient_signature_count(address: str) -> Optional[int]:
 def simulate_check(req: CheckRequest) -> SimResult:
     """Simulate if unsigned_tx present; otherwise intent estimate.
 
-    On simulation failure, falls back to a clearly labeled intent_estimate.
+    A real simulateTransaction response (success OR on-chain program error) is
+    returned as mode=rpc_simulate so the rug/policy screen can show honest
+    deltas and the real program error. intent_estimate is only used as a
+    labeled fallback when the RPC call itself is unavailable.
     """
     if req.unsigned_tx:
         sim = _simulate_raw_tx(req.unsigned_tx, req.programs, req)
-        if sim.ok or (sim.mode == "rpc_simulate" and not sim.error):
+        rpc_call_failed = any(
+            "simulateTransaction RPC call failed" in n for n in (sim.notes or [])
+        )
+        if not rpc_call_failed:
+            # Honest live sim — including program errors (ok=False, error set).
             return sim
-        # Fallback — keep RPC error visible, then overlay estimate
+        # RPC unavailable — labeled fallback, keep the transport error visible.
         est = _estimate_from_intent(req)
         est.notes = [
-            "FALLBACK intent_estimate: real simulateTransaction failed or returned err",
+            "FALLBACK intent_estimate: simulateTransaction RPC unavailable",
             f"sim_error: {sim.error}",
             *list(sim.notes or []),
             *list(est.notes or []),
         ]
         est.error = sim.error
-        # Keep mode distinct so dashboard can show the fallback clearly
         est.mode = "intent_estimate_fallback"
         if sim.programs_touched:
-            # merge
             seen = set(est.programs_touched)
             for p in sim.programs_touched:
                 if p not in seen:
@@ -110,9 +115,10 @@ def _simulate_raw_tx(
     urls = resolve_rpc_urls()
     tx_b64 = unsigned_tx
     account_keys = _account_keys_from_tx_b64(tx_b64)
-    # Prefer payer + recipient from request if present
+    # Watch fee payer + writable accounts + recipient/mint ATAs when present.
+    # Cap keeps getMultipleAccounts payload small on public RPCs.
     watch: list[str] = []
-    for a in account_keys[:6]:
+    for a in account_keys[:16]:
         if a not in watch:
             watch.append(a)
     if req and req.recipient and req.recipient not in watch:
