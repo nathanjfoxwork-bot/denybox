@@ -91,7 +91,7 @@ pytest -q
 - Demo transfer scenarios (a/b/d) build **real unsigned SystemProgram txs** and hit live `simulateTransaction` (`sigVerify=false`, `replaceRecentBlockhash=true`) using a public funded fee payer. No keys held.
 - Fresh-wallet check uses live `getSignaturesForAddress` against a newly generated pubkey (keypair discarded).
 - Scenario (d) escalates naturally: aged non-allowlisted recipient + mid-size transfer in the risk band.
-- Scenario (c) rug screen is live (PumpPortal + holder enrich). A full pump.fun buy instruction is **not** built yet — sim falls back to a clearly labeled `intent_estimate`.
+- Scenario (c) builds a real unsigned `buy_exact_quote_in_v3` (+ create-ATA-idempotent) for the live PumpPortal mint and runs `simulateTransaction` (sigVerify=false). Rug screen still BLOCKs. Program errors surface honestly; `intent_estimate` is only a labeled fallback if RPC is down.
 - Daily spend tracking is in-process / JSONL — not multi-node durable.
 - No real signing path exists on purpose.
 
