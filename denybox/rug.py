@@ -1,9 +1,13 @@
 """Rug screen — reuses Nathan's pumpscanner filters + optional live enrichment."""
 from __future__ import annotations
 
+import asyncio
+import logging
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Coroutine, Optional, TypeVar
 
 from .models import RugResult
 
@@ -15,10 +19,14 @@ if _SCANNER_ROOT.exists() and str(_SCANNER_ROOT) not in sys.path:
 from pumpscanner.filters import FilterThresholds, evaluate, load_ruggers  # noqa: E402
 from pumpscanner.models import TokenSnapshot  # noqa: E402
 
+log = logging.getLogger("denybox.rug")
+
 ROOT = Path(__file__).resolve().parents[1]
 RUGGERS_PATH = ROOT / "ruggers.txt"
 # Prefer pumpscanner's list if ours is empty-ish
 _SCANNER_RUGGERS = _SCANNER_ROOT / "ruggers.txt"
+
+T = TypeVar("T")
 
 
 def _ruggers() -> set[str]:
@@ -84,6 +92,7 @@ def score_from_snapshot_fields(
             "dev_sold": token.dev_sold,
             "block0_buyers": token.block0_buyers,
             "rule_checks": [c.__dict__ for c in result.rule_checks],
+            "source": token.source,
         },
     )
 
@@ -91,7 +100,7 @@ def score_from_snapshot_fields(
 def enrich_and_score(mint: str, seed: Optional[dict[str, Any]] = None) -> RugResult:
     """Live holder enrichment via pumpscanner RPC, then score.
 
-    Falls back to seed-only scoring if RPC enrichment fails.
+    Falls back to seed-only scoring if RPC enrichment fails (loud: error set).
     """
     seed = dict(seed or {})
     seed.setdefault("mint", mint)
@@ -142,9 +151,15 @@ def enrich_and_score(mint: str, seed: Optional[dict[str, Any]] = None) -> RugRes
         finally:
             rpc.close()
     except Exception as e:
+        log.warning("rug enrich failed for %s: %s", mint[:12], e)
         if seed.get("curve_progress_pct") is not None or seed.get("top10_pct") is not None:
             res = score_from_snapshot_fields(mint, seed)
             res.error = f"enrich_failed:{e}"[:200]
+            res.details = {
+                **(res.details or {}),
+                "fallback": True,
+                "fallback_reason": f"enrich_failed:{e}"[:200],
+            }
             return res
         return RugResult(
             ran=True,
@@ -155,51 +170,104 @@ def enrich_and_score(mint: str, seed: Optional[dict[str, Any]] = None) -> RugRes
             red_flags=["enrich_failed"],
             reasons=[f"enrich_failed:{e}"[:200]],
             error=str(e)[:300],
+            details={"fallback": True, "fallback_reason": str(e)[:200]},
         )
 
 
-def fetch_fresh_pump_token(timeout_sec: float = 20.0) -> Optional[dict[str, Any]]:
-    """Pull one fresh create event from PumpPortal WS for the demo."""
-    import asyncio
+@dataclass
+class FreshTokenFetch:
+    """Result of a PumpPortal fresh-mint fetch. Failures are explicit, never silent."""
+
+    token: Optional[dict[str, Any]] = None
+    error: Optional[str] = None
+    source: str = "none"  # pumpportal_ws | none
+
+    @property
+    def ok(self) -> bool:
+        return self.token is not None and bool(self.token.get("mint"))
+
+
+def _run_coro_sync(factory: Callable[[], Coroutine[Any, Any, T]]) -> T:
+    """Run an async factory from sync code whether or not a loop is already running.
+
+    If a loop is active (FastAPI, Playwright sync API, Jupyter, etc.), offload to a
+    worker thread with its own asyncio.run. Never call asyncio.run() on the
+    already-running loop — that used to raise and get swallowed into a silent None.
+    """
+    try:
+        asyncio.get_running_loop()
+        in_loop = True
+    except RuntimeError:
+        in_loop = False
+
+    if not in_loop:
+        return asyncio.run(factory())
+
+    def _in_thread() -> T:
+        return asyncio.run(factory())
+
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="denybox-async") as pool:
+        return pool.submit(_in_thread).result()
+
+
+async def fetch_fresh_pump_token_async(timeout_sec: float = 20.0) -> FreshTokenFetch:
+    """Pull one fresh create event from PumpPortal WS (async; for FastAPI/agents)."""
     import json
     import time
 
     import websockets
 
-    async def _one() -> Optional[dict[str, Any]]:
-        url = "wss://pumpportal.fun/api/data"
-        stop = time.time() + timeout_sec
-        try:
-            async with websockets.connect(url, open_timeout=10, close_timeout=3, ping_interval=20) as ws:
-                await ws.send(json.dumps({"method": "subscribeNewToken"}))
-                while time.time() < stop:
-                    try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=max(0.1, stop - time.time()))
-                    except asyncio.TimeoutError:
-                        continue
-                    try:
-                        msg = json.loads(raw)
-                    except json.JSONDecodeError:
-                        continue
-                    mint = msg.get("mint")
-                    if not mint:
-                        continue
-                    return {
-                        "mint": mint,
-                        "name": msg.get("name") or "",
-                        "symbol": msg.get("symbol") or "",
-                        "creator": msg.get("traderPublicKey") or "",
-                        "bonding_curve": msg.get("bondingCurveKey") or "",
-                        "signature": msg.get("signature") or "",
-                        "initial_buy": msg.get("initialBuy"),
-                        "v_sol": msg.get("vSolInBondingCurve"),
-                        "source": "pumpportal_ws",
-                    }
-        except Exception:
-            return None
-        return None
-
+    url = "wss://pumpportal.fun/api/data"
+    stop = time.time() + timeout_sec
     try:
-        return asyncio.run(_one())
-    except Exception:
-        return None
+        async with websockets.connect(
+            url, open_timeout=10, close_timeout=3, ping_interval=20
+        ) as ws:
+            await ws.send(json.dumps({"method": "subscribeNewToken"}))
+            while time.time() < stop:
+                try:
+                    raw = await asyncio.wait_for(
+                        ws.recv(), timeout=max(0.1, stop - time.time())
+                    )
+                except asyncio.TimeoutError:
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                mint = msg.get("mint")
+                if not mint:
+                    continue
+                token = {
+                    "mint": mint,
+                    "name": msg.get("name") or "",
+                    "symbol": msg.get("symbol") or "",
+                    "creator": msg.get("traderPublicKey") or "",
+                    "bonding_curve": msg.get("bondingCurveKey") or "",
+                    "signature": msg.get("signature") or "",
+                    "initial_buy": msg.get("initialBuy"),
+                    "v_sol": msg.get("vSolInBondingCurve"),
+                    "source": "pumpportal_ws",
+                }
+                return FreshTokenFetch(token=token, source="pumpportal_ws")
+    except Exception as e:
+        log.warning("PumpPortal fresh-token fetch failed: %s", e)
+        return FreshTokenFetch(error=f"pumpportal_ws_error:{e}"[:300], source="none")
+
+    msg = f"PumpPortal fresh-token fetch timed out after {timeout_sec}s"
+    log.warning(msg)
+    return FreshTokenFetch(error=msg, source="none")
+
+
+def fetch_fresh_pump_token(timeout_sec: float = 20.0) -> FreshTokenFetch:
+    """Sync wrapper around fetch_fresh_pump_token_async.
+
+    Safe to call from a running event loop (Playwright, etc.) — offloads to a
+    worker thread instead of asyncio.run()-on-running-loop → silent None.
+    """
+    try:
+        return _run_coro_sync(lambda: fetch_fresh_pump_token_async(timeout_sec=timeout_sec))
+    except Exception as e:
+        # Should be rare (thread/submit failures). Never return a bare None.
+        log.warning("fetch_fresh_pump_token sync wrapper failed: %s", e)
+        return FreshTokenFetch(error=f"sync_wrapper_error:{e}"[:300], source="none")

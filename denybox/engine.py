@@ -1,6 +1,7 @@
 """Core check pipeline: parse → policy → simulate → rug → verdict."""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
@@ -48,7 +49,7 @@ def decide_verdict(
     reasons.extend(pol.hard_block_reasons)
     reasons.extend(pol.escalate_reasons)
 
-    if sim_mode == "intent_estimate":
+    if sim_mode in ("intent_estimate", "intent_estimate_fallback"):
         risk += 5
     if sim_error and sim_mode == "rpc_simulate":
         risk += 15
@@ -151,9 +152,23 @@ def run_check(req: CheckRequest, policy: Policy) -> CheckResult:
     sim = simulate_check(req)
 
     rug: Optional[RugResult] = None
+    meta = dict(req.meta or {})
     if kind == IntentKind.SWAP and req.mint:
         if req.rug_override is not None:
+            logging.getLogger("denybox.engine").warning(
+                "rug_override in use for mint=%s — not live enrichment (fallback)",
+                (req.mint or "")[:12],
+            )
             rug = score_from_snapshot_fields(req.mint, req.rug_override)
+            rug.details = {
+                **(rug.details or {}),
+                "fallback": True,
+                "fallback_reason": "rug_override",
+                "source": (req.rug_override or {}).get("source") or "override",
+            }
+            meta.setdefault("fallback", True)
+            meta.setdefault("fallback_reason", "rug_override")
+            meta.setdefault("sim_source", meta.get("sim") or "intent_estimate")
         else:
             rug = enrich_and_score(req.mint)
 
@@ -166,6 +181,19 @@ def run_check(req: CheckRequest, policy: Policy) -> CheckResult:
         sim_error=sim.error,
         sim_mode=sim.mode,
     )
+
+    # Surface sim fallback on the echoed meta when RPC fell back.
+    if sim and sim.mode == "intent_estimate_fallback":
+        meta.setdefault("fallback", True)
+        meta.setdefault("sim_source", "intent_estimate_fallback")
+        meta.setdefault(
+            "fallback_reason",
+            meta.get("fallback_reason") or "simulateTransaction RPC unavailable",
+        )
+    elif sim and sim.mode == "intent_estimate":
+        meta.setdefault("sim_source", "intent_estimate")
+    elif sim and sim.mode == "rpc_simulate":
+        meta.setdefault("sim_source", "rpc_simulate")
 
     result = CheckResult(
         agent_id=req.agent_id,
@@ -181,6 +209,7 @@ def run_check(req: CheckRequest, policy: Policy) -> CheckResult:
         simulation=sim,
         rug=rug,
         pending=plan.pending,
+        meta=meta,
     )
 
     if plan.verdict == Verdict.APPROVE and req.amount_sol:

@@ -94,6 +94,8 @@ class CheckResult(BaseModel):
     pending: bool = False
     human_decision: Optional[str] = None  # APPROVE | DENY after escalate
     human_decided_at: Optional[str] = None
+    # Echo of request.meta so demo/fallback flags surface in the API result.
+    meta: dict[str, Any] = Field(default_factory=dict)
 
 
 class PendingAction(BaseModel):

@@ -57,6 +57,16 @@ def show(result: dict) -> None:
     print(f"  pending : {result.get('pending')}")
     sim = result.get("simulation") or {}
     print(f"  sim     : mode={sim.get('mode')} ok={sim.get('ok')} err={sim.get('error')}")
+    meta = result.get("meta") or {}
+    if meta.get("fallback") or meta.get("sim_source") or sim.get("mode") in (
+        "intent_estimate",
+        "intent_estimate_fallback",
+    ):
+        print(
+            f"  source  : sim_source={meta.get('sim_source') or sim.get('mode')} "
+            f"fallback={bool(meta.get('fallback'))} "
+            f"reason={meta.get('fallback_reason') or meta.get('note') or '-'}"
+        )
     if sim.get("programs_touched"):
         print(f"  programs: {sim.get('programs_touched')}")
     if sim.get("balance_changes"):
@@ -75,6 +85,13 @@ def show(result: dict) -> None:
             f"  rug     : {rug.get('scanner_verdict')} "
             f"(score {rug.get('scanner_score')}/10, passed={rug.get('passed')})"
         )
+        details = rug.get("details") or {}
+        if details.get("fallback"):
+            print(
+                f"  rug_fb  : fallback={details.get('fallback')} "
+                f"reason={details.get('fallback_reason')} "
+                f"source={details.get('source')}"
+            )
 
 
 def scenario_a(client: httpx.Client, cfg: dict) -> dict:
@@ -134,22 +151,28 @@ def scenario_c(client: httpx.Client, cfg: dict) -> dict:
     banner("(c) Buy fresh pump.fun token that fails rug screen → expect BLOCK")
     mint = None
     seed = None
+    fetch_error = None
     try:
         from denybox.rug import fetch_fresh_pump_token
 
         print("  fetching live create from PumpPortal…")
-        seed = fetch_fresh_pump_token(timeout_sec=18.0)
-        if seed:
+        fetched = fetch_fresh_pump_token(timeout_sec=18.0)
+        if fetched.ok and fetched.token:
+            seed = fetched.token
             mint = seed["mint"]
             print(f"  live mint: {mint} ({seed.get('symbol') or '?'})")
+        else:
+            fetch_error = fetched.error or "no mint in PumpPortal response"
+            print(f"  live fetch unavailable: {fetch_error}")
     except Exception as e:
-        print(f"  live fetch failed ({e})")
+        fetch_error = str(e)[:240]
+        print(f"  live fetch failed ({fetch_error})")
 
     fee_payer = ((cfg.get("demo") or {}).get("sim_fee_payer")) or DEFAULT_SIM_FEE_PAYER
     amount = 0.25
 
     if not mint:
-        print("  no live mint — using harsh rug_override fixture (labeled)")
+        print("  FALLBACK: no live mint — using harsh rug_override fixture (labeled)")
         mint = "RugDemoMint1111111111111111111111111111111"
         seed = {
             "name": "RugDemo",
@@ -176,8 +199,14 @@ def scenario_c(client: httpx.Client, cfg: dict) -> dict:
                 "meta": {
                     "scenario": "c_rug_fail",
                     "live": False,
+                    "fallback": True,
+                    "fallback_reason": fetch_error or "no live mint",
                     "sim": "intent_estimate",
-                    "note": "no live mint — intent_estimate only (labeled fallback)",
+                    "sim_source": "intent_estimate",
+                    "note": (
+                        "FALLBACK: synthetic_fixture + intent_estimate "
+                        f"(fetch: {fetch_error or 'no live mint'})"
+                    ),
                 },
             },
         )
@@ -214,12 +243,15 @@ def scenario_c(client: httpx.Client, cfg: dict) -> dict:
             "live": True,
             "seed": seed,
             "sim": "rpc" if tx_b64 else "intent_estimate",
+            "sim_source": "rpc_simulate" if tx_b64 else "intent_estimate",
+            "fallback": False if tx_b64 else True,
+            "fallback_reason": None if tx_b64 else f"buy_ix_build_failed:{build_err}",
             "pump_build": build_meta,
             "note": (
                 "unsigned buy_exact_quote_in_v3 + create-ATA-idempotent; "
                 "simulateTransaction only (sigVerify=false)"
                 if tx_b64
-                else f"buy ix build failed — intent_estimate fallback: {build_err}"
+                else f"FALLBACK: buy ix build failed — intent_estimate: {build_err}"
             ),
         },
     }
