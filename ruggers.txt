@@ -1,0 +1,3 @@
+# Known rugger / sniper / serial-exploiter wallets (one base58 pubkey per line).
+# Lines starting with # and blank lines are ignored.
+# Scanner fails any token whose creator OR a top holder (excl. curve) is listed.

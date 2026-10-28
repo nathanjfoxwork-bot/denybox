@@ -1,0 +1,195 @@
+"""Core check pipeline: parse → policy → simulate → rug → verdict."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Optional
+
+from .models import (
+    CheckRequest,
+    CheckResult,
+    IntentKind,
+    RugResult,
+    Verdict,
+)
+from .notify import notify_escalate
+from .policy import Policy, PolicyEval, evaluate_policy, parse_intent_fields
+from .rug import enrich_and_score, score_from_snapshot_fields
+from .simulate import recipient_signature_count, simulate_check
+from .store import STORE
+
+
+def _clamp(n: int, lo: int = 0, hi: int = 100) -> int:
+    return max(lo, min(hi, n))
+
+
+@dataclass
+class VerdictPlan:
+    verdict: Verdict
+    risk_score: int
+    reasons: list[str]
+    pending: bool
+
+
+def decide_verdict(
+    *,
+    kind: IntentKind,
+    req: CheckRequest,
+    policy: Policy,
+    pol: PolicyEval,
+    rug: Optional[RugResult],
+    sim_error: Optional[str] = None,
+    sim_mode: str = "intent_estimate",
+) -> VerdictPlan:
+    """Pure verdict logic — unit-tested."""
+    risk = 10
+    risk += pol.risk_delta
+    reasons: list[str] = []
+    reasons.extend(pol.hard_block_reasons)
+    reasons.extend(pol.escalate_reasons)
+
+    if sim_mode == "intent_estimate":
+        risk += 5
+    if sim_error and sim_mode == "rpc_simulate":
+        risk += 15
+        reasons.append(f"simulation error: {sim_error}")
+
+    if rug and rug.ran:
+        if rug.passed is False or rug.scanner_verdict == "SKIP":
+            risk += 45
+            for r in rug.reasons[:6]:
+                reasons.append(f"rug:{r}")
+            if policy.block_on_rug_fail:
+                reasons.append("rug screen FAILED — token looks unsafe")
+        elif rug.scanner_verdict == "WATCH":
+            risk += 25
+            reasons.append("rug screen WATCH — borderline token")
+            if policy.escalate_on_watch:
+                pol.escalate_reasons.append("borderline rug screen (WATCH)")
+                reasons.append("borderline rug screen (WATCH)")
+        else:
+            risk -= 10
+            reasons.append("rug screen passed")
+
+        cp = (rug.details or {}).get("curve_progress_pct")
+        if cp is not None and float(cp) < policy.min_curve_progress_for_auto:
+            risk += 15
+            msg = f"token curve only {float(cp):.1f}% — too fresh for auto-approve"
+            pol.escalate_reasons.append(msg)
+            reasons.append(msg)
+
+    risk = _clamp(risk)
+
+    verdict = Verdict.APPROVE
+    if pol.hard_block_reasons:
+        verdict = Verdict.BLOCK
+    elif rug and rug.ran and policy.block_on_rug_fail and (
+        rug.passed is False or rug.scanner_verdict == "SKIP"
+    ):
+        verdict = Verdict.BLOCK
+    elif risk > policy.escalate_max_risk:
+        verdict = Verdict.BLOCK
+        reasons.append(f"risk score {risk} above block threshold {policy.escalate_max_risk}")
+    elif pol.escalate_reasons or risk > policy.approve_max_risk:
+        verdict = Verdict.ESCALATE
+        for e in pol.escalate_reasons:
+            if e not in reasons:
+                reasons.append(e)
+        reasons.append(f"risk score {risk} needs a human")
+    else:
+        verdict = Verdict.APPROVE
+        if not reasons:
+            reasons.append("all policy checks passed")
+
+    # Allowlisted small transfer stays APPROVE
+    if (
+        verdict == Verdict.ESCALATE
+        and kind == IntentKind.TRANSFER_SOL
+        and req.recipient
+        and req.recipient in policy.recipient_allowlist
+        and float(req.amount_sol or 0) <= policy.per_tx_sol_max
+        and not pol.hard_block_reasons
+        and risk <= policy.approve_max_risk + 10
+    ):
+        verdict = Verdict.APPROVE
+        reasons = [r for r in reasons if "allowlist" not in r and "needs a human" not in r]
+        if not reasons:
+            reasons.append("allowlisted recipient, within caps")
+
+    pending = verdict == Verdict.ESCALATE and policy.require_human_on_escalate
+    # de-dupe reasons preserve order
+    seen = set()
+    uniq = []
+    for r in reasons:
+        if r not in seen:
+            seen.add(r)
+            uniq.append(r)
+    return VerdictPlan(verdict=verdict, risk_score=risk, reasons=uniq, pending=pending)
+
+
+def run_check(req: CheckRequest, policy: Policy) -> CheckResult:
+    req = parse_intent_fields(req)
+    kind = req.kind or IntentKind.UNKNOWN
+
+    sig_count: Optional[int] = None
+    if (
+        kind == IntentKind.TRANSFER_SOL
+        and req.recipient
+        and policy.block_fresh_wallets
+        and req.force_fresh_recipient is None
+    ):
+        sig_count = recipient_signature_count(req.recipient)
+
+    daily = STORE.daily_spent_sol()
+    pol = evaluate_policy(
+        req,
+        policy,
+        daily_spent_sol=daily,
+        recipient_sig_count=sig_count,
+    )
+
+    sim = simulate_check(req)
+
+    rug: Optional[RugResult] = None
+    if kind == IntentKind.SWAP and req.mint:
+        if req.rug_override is not None:
+            rug = score_from_snapshot_fields(req.mint, req.rug_override)
+        else:
+            rug = enrich_and_score(req.mint)
+
+    plan = decide_verdict(
+        kind=kind,
+        req=req,
+        policy=policy,
+        pol=pol,
+        rug=rug,
+        sim_error=sim.error,
+        sim_mode=sim.mode,
+    )
+
+    result = CheckResult(
+        agent_id=req.agent_id,
+        intent=req.intent,
+        kind=kind,
+        amount_sol=req.amount_sol,
+        recipient=req.recipient,
+        mint=req.mint,
+        verdict=plan.verdict,
+        risk_score=plan.risk_score,
+        reasons=plan.reasons,
+        policy_hits=pol.hits,
+        simulation=sim,
+        rug=rug,
+        pending=plan.pending,
+    )
+
+    if plan.verdict == Verdict.APPROVE and req.amount_sol:
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        STORE._daily_spent[day] = STORE._daily_spent.get(day, 0.0) + float(req.amount_sol)
+
+    STORE.add(result)
+
+    if plan.pending:
+        notify_escalate(result)
+
+    return result

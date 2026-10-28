@@ -1,0 +1,52 @@
+# Denybox owner policy — read-only firewall rules.
+# No private keys. No signing. Verdicts only.
+
+wallet_label: "demo-agent-wallet"
+# Demo agent "owns" this fictional balance (SOL) for spend-cap math.
+assumed_balance_sol: 12.5
+
+spend:
+  per_tx_sol_max: 0.5
+  daily_sol_max: 2.0
+  per_tx_usd_max: 100
+  daily_usd_max: 400
+  sol_usd_estimate: 150
+
+recipients:
+  # Real aged mainnet addresses (have on-chain history). Used for demo allowlist.
+  allowlist:
+    - "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1"   # aged mainnet wallet (Raydium authority)
+    - "GJRs4FwHtemZ5ZE9x3FNvJ8TMwitKTh21yxdRPqn7npE"   # funded sim fee-payer (also allowlisted)
+  denylist:
+    - "2nWvy2vPm9zDdoWfEQqHjiBARDELzW3wu7FNCuodApvk"   # demo denylist entry
+  block_fresh_wallets: true
+  fresh_wallet_max_sigs: 0
+
+programs:
+  allowlist:
+    - "11111111111111111111111111111111"              # System Program
+    - "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"   # SPL Token
+    - "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"  # Associated Token
+    - "ComputeBudget111111111111111111111111111111"   # Compute Budget
+    - "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"  # pump.fun
+  denylist: []
+
+approvals:
+  block_unlimited_approvals: true
+  unlimited_threshold_raw: 1000000000000000000
+
+swaps:
+  max_slippage_bps: 300
+  block_on_rug_fail: true
+  escalate_on_watch: true
+  approve_max_risk: 35
+  escalate_max_risk: 65
+  min_curve_progress_for_auto: 10
+
+escalate:
+  require_human: true
+
+# Demo-only constants (not secrets): public funded fee payer for unsigned sim txs.
+demo:
+  sim_fee_payer: "GJRs4FwHtemZ5ZE9x3FNvJ8TMwitKTh21yxdRPqn7npE"
+  escalate_aged_recipient: "AC5RDfQFmDS1deWZos921JfqscXdByf8BKHs5ACWjtW2"
