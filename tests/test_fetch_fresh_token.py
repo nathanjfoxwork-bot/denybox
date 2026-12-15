@@ -6,7 +6,10 @@ import json
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from denybox.rug import (
+    PUMPSCANNER_AVAILABLE,
     FreshTokenFetch,
     _run_coro_sync,
     fetch_fresh_pump_token,
@@ -196,6 +199,7 @@ def test_fresh_token_fetch_truthiness_contract():
     assert good.ok
 
 
+@pytest.mark.skipif(not PUMPSCANNER_AVAILABLE, reason="pumpscanner not available (set DENYBOX_PUMPSCANNER_PATH)")
 def test_engine_surfaces_rug_override_fallback_in_result_meta(monkeypatch):
     """rug_override / fixture path must set meta.fallback — never a silent swap."""
     from denybox.engine import run_check

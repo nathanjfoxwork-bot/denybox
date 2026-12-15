@@ -1,8 +1,9 @@
-"""Rug screen — reuses Nathan's pumpscanner filters + optional live enrichment."""
+"""Rug screen — optional pumpscanner filters + live enrichment (skipped cleanly if absent)."""
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -11,20 +12,48 @@ from typing import Any, Callable, Coroutine, Optional, TypeVar
 
 from .models import RugResult
 
-# Import pumpscanner from sibling project without installing.
-_SCANNER_ROOT = Path("/workspace/trenches/pumpscanner")
-if _SCANNER_ROOT.exists() and str(_SCANNER_ROOT) not in sys.path:
+# The rug screen uses the read-only "pumpscanner" filters. They are optional:
+# set DENYBOX_PUMPSCANNER_PATH to a pumpscanner checkout (or make the package
+# importable some other way). If it is missing, the rug screen is skipped
+# cleanly and verdicts say so.
+_env_path = os.environ.get("DENYBOX_PUMPSCANNER_PATH", "").strip()
+_SCANNER_ROOT: Optional[Path] = Path(_env_path).expanduser() if _env_path else None
+if _SCANNER_ROOT is not None and _SCANNER_ROOT.exists() and str(_SCANNER_ROOT) not in sys.path:
     sys.path.insert(0, str(_SCANNER_ROOT))
 
-from pumpscanner.filters import FilterThresholds, evaluate, load_ruggers  # noqa: E402
-from pumpscanner.models import TokenSnapshot  # noqa: E402
+try:
+    from pumpscanner.filters import FilterThresholds, evaluate, load_ruggers
+    from pumpscanner.models import TokenSnapshot
+
+    PUMPSCANNER_AVAILABLE = True
+except ImportError:  # pragma: no cover - exercised via monkeypatch in tests
+    PUMPSCANNER_AVAILABLE = False
+
+SKIP_REASON = (
+    "rug check skipped: pumpscanner not available "
+    "(set DENYBOX_PUMPSCANNER_PATH to enable the pump.fun rug screen)"
+)
+
+
+def skipped_result(mint: Optional[str] = None) -> RugResult:
+    """Explicit 'rug screen did not run' result. Never a silent pass."""
+    return RugResult(
+        ran=False,
+        mint=mint,
+        passed=None,
+        scanner_verdict=None,
+        reasons=[SKIP_REASON],
+        error="pumpscanner_unavailable",
+        details={"skipped": True, "source": "skipped"},
+    )
+
 
 log = logging.getLogger("denybox.rug")
 
 ROOT = Path(__file__).resolve().parents[1]
 RUGGERS_PATH = ROOT / "ruggers.txt"
 # Prefer pumpscanner's list if ours is empty-ish
-_SCANNER_RUGGERS = _SCANNER_ROOT / "ruggers.txt"
+_SCANNER_RUGGERS = (_SCANNER_ROOT / "ruggers.txt") if _SCANNER_ROOT else None
 
 T = TypeVar("T")
 
@@ -33,20 +62,24 @@ def _ruggers() -> set[str]:
     paths = [RUGGERS_PATH, _SCANNER_RUGGERS]
     lines: list[str] = []
     for p in paths:
-        if p.exists():
+        if p is not None and p.exists():
             lines.extend(p.read_text().splitlines())
     return load_ruggers(lines)
 
 
-DEFAULT_THRESHOLDS = FilterThresholds(
-    top10_max_pct=25.0,
-    dev_max_pct=5.0,
-    curve_progress_min_pct=15.0,
-    curve_progress_max_pct=80.0,
-    max_block0_buyers=3,
-    require_dev_not_sold=True,
-    fail_on_rugger=True,
-    fail_closed_on_holder_error=True,
+DEFAULT_THRESHOLDS = (
+    FilterThresholds(
+        top10_max_pct=25.0,
+        dev_max_pct=5.0,
+        curve_progress_min_pct=15.0,
+        curve_progress_max_pct=80.0,
+        max_block0_buyers=3,
+        require_dev_not_sold=True,
+        fail_on_rugger=True,
+        fail_closed_on_holder_error=True,
+    )
+    if PUMPSCANNER_AVAILABLE
+    else None
 )
 
 
@@ -56,6 +89,8 @@ def score_from_snapshot_fields(
     thresholds: FilterThresholds | None = None,
 ) -> RugResult:
     """Score a token from pre-filled snapshot fields (demo overrides or live enrich)."""
+    if not PUMPSCANNER_AVAILABLE:
+        return skipped_result(mint)
     thr = thresholds or DEFAULT_THRESHOLDS
     token = TokenSnapshot(
         mint=mint,
@@ -102,6 +137,8 @@ def enrich_and_score(mint: str, seed: Optional[dict[str, Any]] = None) -> RugRes
 
     Falls back to seed-only scoring if RPC enrichment fails (loud: error set).
     """
+    if not PUMPSCANNER_AVAILABLE:
+        return skipped_result(mint)
     seed = dict(seed or {})
     seed.setdefault("mint", mint)
     try:
@@ -109,7 +146,10 @@ def enrich_and_score(mint: str, seed: Optional[dict[str, Any]] = None) -> RugRes
         from pumpscanner.holders import enrich_holders
         from pumpscanner.rpc import RpcClient
 
-        cfg = load_config(_SCANNER_ROOT / "config.yaml")
+        import pumpscanner as _ps
+
+        _cfg_root = _SCANNER_ROOT or Path(_ps.__file__).resolve().parents[1]
+        cfg = load_config(_cfg_root / "config.yaml")
         urls, _label = resolve_rpc_urls(cfg)
         rpc = RpcClient(
             urls,

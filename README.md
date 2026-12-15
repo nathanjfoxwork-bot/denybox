@@ -6,7 +6,7 @@ Before an agent signs anything, Denybox checks the transaction and returns a ver
 
 1. **Owner policy** - spend caps, recipient allow/deny lists, fresh-wallet rules, program allowlist (`policy.yaml`)
 2. **Live simulation** - the unsigned transaction runs through Solana `simulateTransaction`, so the check sees what it would actually do
-3. **Rug screen** - pump.fun tokens go through a rug filter (holder concentration, creator holdings, curve progress, known ruggers)
+3. **Rug screen** - pump.fun tokens go through a rug filter (holder concentration, creator holdings, curve progress, known ruggers). Optional, see below.
 4. **Verdict** - `APPROVE`, `BLOCK`, or `ESCALATE` to a human (dashboard or optional Telegram)
 
 **Read-only by design.** Denybox holds no private keys, signs nothing, and broadcasts nothing. Transactions are simulated with `sigVerify=false`, and the demo uses no real funds. There is no signing code path in this repo. The agent's own signer stays in charge of keys and only signs after Denybox says APPROVE.
@@ -26,10 +26,15 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-The rug screen uses filters from the small read-only `pumpscanner` helper package. `denybox/rug.py` looks for it at `/workspace/trenches/pumpscanner`. On any other machine, put a copy on your path:
+### Optional: the pump.fun rug screen
+
+The rug screen (step 3) uses filters from a small read-only helper package, `pumpscanner`, which is **not** part of this repo. It is optional:
+
+- **Without it** (the default after a fresh clone), the rug screen is skipped cleanly. Nothing crashes, verdicts include the note `rug check skipped: pumpscanner not available`, the demo skips scenario C with a clear message, and the one test that needs it is skipped.
+- **With it**, point Denybox at a pumpscanner checkout (or make the package importable) and the full behavior is on, including scenario C:
 
 ```bash
-export PYTHONPATH=/path/to/pumpscanner
+export DENYBOX_PUMPSCANNER_PATH=/path/to/pumpscanner
 ```
 
 Optional config goes in `.env` (see `.env.example`): `HELIUS_API_KEY` for a private Solana RPC, and `TELEGRAM_BOT_TOKEN` plus `TELEGRAM_CHAT_ID` for escalation pings. Without them Denybox uses public RPCs and shows escalations on the dashboard only.
@@ -65,7 +70,7 @@ It needs internet access because every scenario runs a live `simulateTransaction
 | C | Buy of a fresh pump.fun token that fails the rug screen | **BLOCK** |
 | D | Moderate transfer to an aged, non-allowlisted address | **ESCALATE** |
 
-Open http://127.0.0.1:8787/ to see the verdicts on the dashboard. Screenshots are in `docs/stills/`.
+Without pumpscanner, scenario C prints `SKIPPED` and scenarios A, B and D still run. Open http://127.0.0.1:8787/ to see the verdicts on the dashboard. Screenshots are in `docs/stills/`.
 
 ## Use it from a bot
 
@@ -84,7 +89,7 @@ See `examples/trading_bot_guard.py` for a full check-before-sign example.
 pytest -q
 ```
 
-The tests mock the network, so they run offline.
+The tests run offline. Without pumpscanner, the single test that needs it is skipped and the rest pass.
 
 ## Limits
 

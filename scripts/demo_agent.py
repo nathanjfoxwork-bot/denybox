@@ -21,8 +21,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, "/workspace/trenches/pumpscanner")
 
+from denybox.rug import PUMPSCANNER_AVAILABLE, SKIP_REASON  # noqa: E402
 from denybox.txbuild import (  # noqa: E402
     DEFAULT_SIM_FEE_PAYER,
     PUMP_PROGRAM_ID,
@@ -304,6 +304,11 @@ def main() -> int:
 
         results = []
         for fn in (scenario_a, scenario_b, scenario_c, scenario_d):
+            if fn is scenario_c and not PUMPSCANNER_AVAILABLE:
+                banner("(c) Buy fresh pump.fun token that fails rug screen → SKIPPED")
+                print(f"  SKIPPED: {SKIP_REASON}")
+                print("  Scenarios a, b, d do not need the rug screen and still run.")
+                continue
             r = fn(client, cfg)
             show(r)
             results.append(r)

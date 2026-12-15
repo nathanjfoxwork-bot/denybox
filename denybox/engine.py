@@ -55,6 +55,10 @@ def decide_verdict(
         risk += 15
         reasons.append(f"simulation error: {sim_error}")
 
+    if rug and not rug.ran:
+        # Rug screen was requested but could not run (pumpscanner missing). Say so loudly.
+        for r in rug.reasons[:1]:
+            reasons.append(r)
     if rug and rug.ran:
         if rug.passed is False or rug.scanner_verdict == "SKIP":
             risk += 45
