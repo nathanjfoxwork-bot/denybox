@@ -95,6 +95,20 @@ def policy_view():
         "max_slippage_bps": p.max_slippage_bps,
         "approve_max_risk": p.approve_max_risk,
         "escalate_max_risk": p.escalate_max_risk,
+        "token_extensions": {
+            "on_unreadable": p.token_extensions.on_unreadable.value,
+            "mint_authority": p.token_extensions.mint_authority.value,
+            "freeze_authority": p.token_extensions.freeze_authority.value,
+            "permanent_delegate": p.token_extensions.permanent_delegate.value,
+            "transfer_hook": p.token_extensions.transfer_hook.value,
+            "transfer_hook_allowlist": sorted(p.token_extensions.transfer_hook_allowlist),
+            "transfer_fee_max_bps": p.token_extensions.transfer_fee_max_bps,
+            "transfer_fee": p.token_extensions.transfer_fee.value,
+            "default_account_state_frozen": p.token_extensions.default_account_state_frozen.value,
+            "non_transferable": p.token_extensions.non_transferable.value,
+            "confidential_transfer": p.token_extensions.confidential_transfer.value,
+            "mint_close_authority": p.token_extensions.mint_close_authority.value,
+        },
         "daily_spent_sol": STORE.daily_spent_sol(),
     }
 

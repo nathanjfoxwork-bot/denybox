@@ -127,3 +127,23 @@ def test_non_allowlisted_escalates():
 
 def test_infer_kind():
     assert infer_kind(CheckRequest(intent="swap 1 SOL for ABC")) == IntentKind.SWAP
+
+
+def test_parse_buy_intent():
+    req = CheckRequest(intent="buy 0.2 SOL of SomeMint111")
+    out = parse_intent_fields(req)
+    assert out.kind == IntentKind.SWAP
+    assert out.amount_sol == 0.2
+    assert out.mint == "SomeMint111"
+
+
+def test_infer_kind_buy():
+    assert infer_kind(CheckRequest(intent="buy 1 SOL of ABC")) == IntentKind.SWAP
+
+
+def test_transfer_intent_wins_over_buy_word():
+    allow = _allow()
+    req = CheckRequest(intent=f"transfer 0.1 SOL to {allow} then buy coffee")
+    out = parse_intent_fields(req)
+    assert out.kind == IntentKind.TRANSFER_SOL
+    assert out.recipient == allow

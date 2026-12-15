@@ -1,4 +1,4 @@
-"""Core check pipeline: parse → policy → simulate → rug → verdict."""
+"""Core check pipeline: parse → policy → simulate → rug + token mint → verdict."""
 from __future__ import annotations
 
 import logging
@@ -11,6 +11,7 @@ from .models import (
     CheckResult,
     IntentKind,
     RugResult,
+    TokenScreen,
     Verdict,
 )
 from .notify import notify_escalate
@@ -18,6 +19,7 @@ from .policy import Policy, PolicyEval, evaluate_policy, parse_intent_fields
 from .rug import enrich_and_score, score_from_snapshot_fields
 from .simulate import recipient_signature_count, simulate_check
 from .store import STORE
+from .token2022 import screen_mint
 
 
 def _clamp(n: int, lo: int = 0, hi: int = 100) -> int:
@@ -32,6 +34,13 @@ class VerdictPlan:
     pending: bool
 
 
+def _screens_mint(kind: IntentKind, req: CheckRequest) -> bool:
+    """True when this check is a buy or swap that names a mint."""
+    if not (req.mint or "").strip():
+        return False
+    return kind in (IntentKind.SWAP, IntentKind.RAW_TX)
+
+
 def decide_verdict(
     *,
     kind: IntentKind,
@@ -41,13 +50,25 @@ def decide_verdict(
     rug: Optional[RugResult],
     sim_error: Optional[str] = None,
     sim_mode: str = "intent_estimate",
+    token_screen: Optional[TokenScreen] = None,
 ) -> VerdictPlan:
     """Pure verdict logic — unit-tested."""
     risk = 10
     risk += pol.risk_delta
     reasons: list[str] = []
+    token_blocks: list[str] = []
+    token_escalates: list[str] = []
+    if token_screen is not None:
+        token_blocks = list(token_screen.block_reasons)
+        token_escalates = list(token_screen.escalate_reasons)
+        risk += int(token_screen.risk_delta)
     reasons.extend(pol.hard_block_reasons)
     reasons.extend(pol.escalate_reasons)
+    reasons.extend(token_blocks)
+    reasons.extend(token_escalates)
+    if token_screen is not None:
+        reasons.extend(token_screen.warn_reasons)
+        reasons.extend(token_screen.info_reasons)
 
     if sim_mode in ("intent_estimate", "intent_estimate_fallback"):
         risk += 5
@@ -86,7 +107,7 @@ def decide_verdict(
     risk = _clamp(risk)
 
     verdict = Verdict.APPROVE
-    if pol.hard_block_reasons:
+    if pol.hard_block_reasons or token_blocks:
         verdict = Verdict.BLOCK
     elif rug and rug.ran and policy.block_on_rug_fail and (
         rug.passed is False or rug.scanner_verdict == "SKIP"
@@ -95,7 +116,7 @@ def decide_verdict(
     elif risk > policy.escalate_max_risk:
         verdict = Verdict.BLOCK
         reasons.append(f"risk score {risk} above block threshold {policy.escalate_max_risk}")
-    elif pol.escalate_reasons or risk > policy.approve_max_risk:
+    elif pol.escalate_reasons or token_escalates or risk > policy.approve_max_risk:
         verdict = Verdict.ESCALATE
         for e in pol.escalate_reasons:
             if e not in reasons:
@@ -109,6 +130,8 @@ def decide_verdict(
     # Allowlisted small transfer stays APPROVE
     if (
         verdict == Verdict.ESCALATE
+        and not token_blocks
+        and not token_escalates
         and kind == IntentKind.TRANSFER_SOL
         and req.recipient
         and req.recipient in policy.recipient_allowlist
@@ -176,6 +199,10 @@ def run_check(req: CheckRequest, policy: Policy) -> CheckResult:
         else:
             rug = enrich_and_score(req.mint)
 
+    token_screen: Optional[TokenScreen] = None
+    if _screens_mint(kind, req):
+        token_screen = screen_mint(req.mint or "", policy)
+
     plan = decide_verdict(
         kind=kind,
         req=req,
@@ -184,6 +211,7 @@ def run_check(req: CheckRequest, policy: Policy) -> CheckResult:
         rug=rug,
         sim_error=sim.error,
         sim_mode=sim.mode,
+        token_screen=token_screen,
     )
 
     # Surface sim fallback on the echoed meta when RPC fell back.
@@ -212,6 +240,7 @@ def run_check(req: CheckRequest, policy: Policy) -> CheckResult:
         policy_hits=pol.hits,
         simulation=sim,
         rug=rug,
+        token_screen=token_screen,
         pending=plan.pending,
         meta=meta,
     )

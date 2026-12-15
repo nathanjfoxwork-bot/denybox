@@ -43,6 +43,27 @@ swaps:
   escalate_max_risk: 65
   min_curve_progress_for_auto: 10
 
+# SPL Token and Token-2022 mint checks for buys and swaps.
+# Read-only getAccountInfo. These run even when pumpscanner is not installed.
+# Actions: off | warn | escalate | block
+# on_unreadable is only escalate or block — a buy is never silently approved
+# when the mint account cannot be read or decoded.
+# The transfer fee compared is the higher of the two scheduled fees
+# (older and newer). 100 bps = 1%.
+token_extensions:
+  on_unreadable: escalate
+  mint_authority: escalate
+  freeze_authority: escalate
+  permanent_delegate: block
+  transfer_hook: escalate
+  transfer_hook_allowlist: []
+  transfer_fee_max_bps: 100
+  transfer_fee: escalate
+  default_account_state_frozen: block
+  non_transferable: block
+  confidential_transfer: escalate
+  mint_close_authority: escalate
+
 escalate:
   require_human: true
 
