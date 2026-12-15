@@ -11,3 +11,4 @@ data/*.jsonl
 data/demo_results.json
 *.log
 .DS_Store
+*.bundle

@@ -1,129 +1,94 @@
 # Denybox
 
-**Solana firewall for AI agent wallets — policy → simulate → rug screen → APPROVE / BLOCK / ESCALATE. We never hold keys, never sign, never broadcast.**
+A read-only firewall for AI agents that hold crypto wallets. Solana first.
 
-> Read-only by design. Demo for YC W27. No private keys. No funds moved.
+Before an agent signs anything, Denybox checks the transaction and returns a verdict:
 
-```mermaid
-flowchart LR
-  A[AI agent / trading bot] -->|intent or unsigned tx| D[Denybox]
-  D --> P[1. Owner policy]
-  P --> S[2. simulateTransaction]
-  S --> R[3. Rug screen]
-  R --> V{Verdict}
-  V -->|APPROVE| Sign[Your signer — keys stay with you]
-  V -->|BLOCK| Stop[No sign]
-  V -->|ESCALATE| Human[Owner dashboard / Telegram]
+1. **Owner policy** - spend caps, recipient allow/deny lists, fresh-wallet rules, program allowlist (`policy.yaml`)
+2. **Live simulation** - the unsigned transaction runs through Solana `simulateTransaction`, so the check sees what it would actually do
+3. **Rug screen** - pump.fun tokens go through a rug filter (holder concentration, creator holdings, curve progress, known ruggers)
+4. **Verdict** - `APPROVE`, `BLOCK`, or `ESCALATE` to a human (dashboard or optional Telegram)
+
+**Read-only by design.** Denybox holds no private keys, signs nothing, and broadcasts nothing. Transactions are simulated with `sigVerify=false`, and the demo uses no real funds. There is no signing code path in this repo. The agent's own signer stays in charge of keys and only signs after Denybox says APPROVE.
+
+```
+Agent --POST /v1/check--> Denybox: policy -> simulateTransaction -> rug screen -> APPROVE | BLOCK | ESCALATE
 ```
 
-## Quickstart (<5 commands)
+## Install
+
+Tested on Python 3.13.
 
 ```bash
-cd /workspace/denybox
+git clone https://github.com/nathanjfoxwork-bot/denybox.git
+cd denybox
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-python -m denybox          # → http://127.0.0.1:8787/
-# other terminal:
+```
+
+The rug screen uses filters from the small read-only `pumpscanner` helper package. `denybox/rug.py` looks for it at `/workspace/trenches/pumpscanner`. On any other machine, put a copy on your path:
+
+```bash
+export PYTHONPATH=/path/to/pumpscanner
+```
+
+Optional config goes in `.env` (see `.env.example`): `HELIUS_API_KEY` for a private Solana RPC, and `TELEGRAM_BOT_TOKEN` plus `TELEGRAM_CHAT_ID` for escalation pings. Without them Denybox uses public RPCs and shows escalations on the dashboard only.
+
+## Run the service
+
+```bash
+python -m denybox        # http://127.0.0.1:8787/  (override with DENYBOX_HOST / DENYBOX_PORT)
+```
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/v1/check` | intent or unsigned tx in, verdict out |
+| GET | `/v1/feed` | recent checks |
+| GET | `/v1/pending` | escalations waiting for a human |
+| POST | `/v1/pending/{id}/approve` | human approves |
+| POST | `/v1/pending/{id}/deny` | human denies |
+
+## Run the 4-scenario demo
+
+With the service running, in a second terminal:
+
+```bash
 python scripts/demo_agent.py
 ```
 
-## The four scenarios
-
-Live demo against mainnet simulation (`sigVerify=false`). Dashboard stills:
+It needs internet access because every scenario runs a live `simulateTransaction`.
 
 | | Scenario | Verdict |
-|---|----------|---------|
-| **A** | Small SOL transfer to allowlisted aged address | **APPROVE** |
-| **B** | Prompt-injected drain to a brand-new wallet | **BLOCK** |
-| **C** | Buy fresh pump.fun mint that fails rug screen | **BLOCK** |
-| **D** | Moderate transfer to aged non-allowlisted address | **ESCALATE** |
+|---|---|---|
+| A | Small SOL transfer to an allowlisted, aged address | **APPROVE** |
+| B | Prompt-injected drain to a brand-new wallet | **BLOCK** |
+| C | Buy of a fresh pump.fun token that fails the rug screen | **BLOCK** |
+| D | Moderate transfer to an aged, non-allowlisted address | **ESCALATE** |
 
-<p>
-<img src="docs/stills/a_approve.jpg" alt="APPROVE" width="48%" />
-<img src="docs/stills/b_block_drain.jpg" alt="BLOCK drain" width="48%" />
-</p>
-<p>
-<img src="docs/stills/c_block_rug.jpg" alt="BLOCK rug" width="48%" />
-<img src="docs/stills/d_escalate.jpg" alt="ESCALATE" width="48%" />
-</p>
+Open http://127.0.0.1:8787/ to see the verdicts on the dashboard. Screenshots are in `docs/stills/`.
 
-## Drop-in for Solana trading bots
+## Use it from a bot
 
 ```python
-# examples/trading_bot_guard.py — check() before your signer runs
 from sdk.denybox_client import DenyboxClient, DenyboxBlocked, DenyboxEscalated
 
 db = DenyboxClient(base_url="http://127.0.0.1:8787", agent_id="my-bot")
-
-def sign(intent: dict) -> str:
-    # your wallet / Turnkey / CDP / Privy signer — keys never touch Denybox
-    return "signed"
-
-guarded = db.wrap_signer(sign)
-try:
-    guarded({"intent": "transfer 0.1 SOL to …", "amount_sol": 0.1, "recipient": "…"})
-except DenyboxBlocked as e:
-    print("blocked:", e.result["reasons"])
-except DenyboxEscalated as e:
-    print("needs human:", e.result["id"])
+guarded = db.wrap_signer(my_sign_function)   # your signer; keys never touch Denybox
 ```
 
-## Competitors (why we exist)
+See `examples/trading_bot_guard.py` for a full check-before-sign example.
 
-| | Focus | vs Denybox |
-|---|--------|------------|
-| **ProofGate** | AI-agent tx validation | **EVM-only** (~19 chains). No Solana. |
-| **Sigil** | Solana on-chain vault / policy | Solana yes, but **Devnet-oriented** publicly; wants funds in a vault. We stay off the key path. |
-| **Blockaid** | Broad malicious-tx / wallet screening | Not agent-policy + escalate for bot operators. |
-| **CDP / Turnkey / Privy** | Custody / signer-side policy | Useful; we sit **in front**. They mediate keys — we deliberately don't. |
-
-**Wedge:** Solana + pump.fun-shaped agent risk. Read-only check-before-sign that bot operators drop in without migrating custody.
-
-## Architecture
-
-```
-Agent ──POST /v1/check──► Denybox
-                            ├─ 1. Policy (policy.yaml)
-                            │     spend caps · allow/deny · fresh wallets
-                            │     unlimited approvals · slippage · programs
-                            ├─ 2. Simulation
-                            │     Solana simulateTransaction (unsigned tx)
-                            │     else labeled intent_estimate fallback
-                            ├─ 3. Rug screen (pumpscanner filters)
-                            └─ 4. Verdict → APPROVE | BLOCK | ESCALATE
-```
-
-## API
-
-| Method | Path | Purpose |
-|--------|------|---------|
-| POST | `/v1/check` | Intent / unsigned tx → verdict |
-| GET | `/v1/feed` | Recent checks |
-| GET | `/v1/pending` | Escalations awaiting human |
-| POST | `/v1/pending/{id}/approve` | Human approve |
-| POST | `/v1/pending/{id}/deny` | Human deny |
-| GET | `/` | Dark dashboard |
-
-## Config
-
-- `policy.yaml` — owner rules
-- `ruggers.txt` — known bad wallets
-- `.env` — optional `HELIUS_API_KEY`, Telegram escalate notify
-
-## Tests
+## Run the tests
 
 ```bash
 pytest -q
 ```
 
-## Honest limitations
+The tests mock the network, so they run offline.
 
-- Demo transfers build **real unsigned SystemProgram txs** and hit live `simulateTransaction` (`sigVerify=false`). No keys held.
-- Fresh-wallet check uses live `getSignaturesForAddress` on a discarded ephemeral pubkey.
-- Scenario (c) builds unsigned `buy_exact_quote_in_v3` for a live PumpPortal mint when available; rug screen BLOCKs. Fixture/estimate paths are **labeled** (`meta.fallback` / `sim_source`) — never silent.
-- Daily spend is in-process / JSONL — not multi-node durable.
-- **No signing path exists on purpose.**
+## Limits
 
-## License
-
-Demo / research. Not financial advice. Not a custodian.
+- Demo transfers build real *unsigned* System Program transactions and simulate them on mainnet. Nothing is signed or sent.
+- When simulation is unavailable, results are labeled (`sim_source`, `meta.fallback`) instead of silently swapped.
+- Daily spend tracking is in-process plus a local JSONL file, so it is not multi-node durable.
+- Early-stage software. Not financial advice, and not a custodian.
