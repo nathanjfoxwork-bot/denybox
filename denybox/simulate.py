@@ -48,6 +48,18 @@ def _rpc_call(urls: list[str], method: str, params: list[Any], timeout: float = 
     raise RuntimeError(f"RPC failed: {last_err}")
 
 
+def get_account_info(address: str, *, encoding: str = "base64") -> Any:
+    """Read-only getAccountInfo. Returns the JSON-RPC result (context + value).
+
+    Never signs and never broadcasts. Callers decode mint bytes themselves.
+    """
+    return _rpc_call(
+        resolve_rpc_urls(),
+        "getAccountInfo",
+        [address, {"encoding": encoding, "commitment": "confirmed"}],
+    )
+
+
 def recipient_signature_count(address: str) -> Optional[int]:
     """How many recent signatures involve this address. 0 ≈ brand-new wallet."""
     try:

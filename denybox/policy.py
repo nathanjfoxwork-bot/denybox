@@ -2,12 +2,58 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
 import yaml
 
 from .models import CheckRequest, IntentKind, PolicyHit
+
+
+class ExtensionAction(str, Enum):
+    """What a token-mint finding does to the verdict."""
+
+    OFF = "off"
+    WARN = "warn"
+    ESCALATE = "escalate"
+    BLOCK = "block"
+
+
+# on_unreadable cannot be turned off: a buy is never a silent approve.
+_UNREADABLE_ACTIONS = frozenset({ExtensionAction.ESCALATE, ExtensionAction.BLOCK})
+
+
+@dataclass
+class TokenExtensionRules:
+    """Owner knobs for SPL Token and Token-2022 mint checks."""
+
+    on_unreadable: ExtensionAction = ExtensionAction.ESCALATE
+    mint_authority: ExtensionAction = ExtensionAction.ESCALATE
+    freeze_authority: ExtensionAction = ExtensionAction.ESCALATE
+    permanent_delegate: ExtensionAction = ExtensionAction.BLOCK
+    transfer_hook: ExtensionAction = ExtensionAction.ESCALATE
+    transfer_hook_allowlist: set[str] = field(default_factory=set)
+    transfer_fee_max_bps: int = 100
+    transfer_fee: ExtensionAction = ExtensionAction.ESCALATE
+    default_account_state_frozen: ExtensionAction = ExtensionAction.BLOCK
+    non_transferable: ExtensionAction = ExtensionAction.BLOCK
+    confidential_transfer: ExtensionAction = ExtensionAction.ESCALATE
+    mint_close_authority: ExtensionAction = ExtensionAction.ESCALATE
+
+
+_ACTION_FIELDS: tuple[tuple[str, ExtensionAction, Optional[frozenset[ExtensionAction]]], ...] = (
+    ("on_unreadable", ExtensionAction.ESCALATE, _UNREADABLE_ACTIONS),
+    ("mint_authority", ExtensionAction.ESCALATE, None),
+    ("freeze_authority", ExtensionAction.ESCALATE, None),
+    ("permanent_delegate", ExtensionAction.BLOCK, None),
+    ("transfer_hook", ExtensionAction.ESCALATE, None),
+    ("transfer_fee", ExtensionAction.ESCALATE, None),
+    ("default_account_state_frozen", ExtensionAction.BLOCK, None),
+    ("non_transferable", ExtensionAction.BLOCK, None),
+    ("confidential_transfer", ExtensionAction.ESCALATE, None),
+    ("mint_close_authority", ExtensionAction.ESCALATE, None),
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +83,55 @@ class Policy:
     escalate_max_risk: int = 65
     min_curve_progress_for_auto: float = 10.0
     require_human_on_escalate: bool = True
+    token_extensions: TokenExtensionRules = field(default_factory=TokenExtensionRules)
+
+
+def _parse_extension_action(
+    field_name: str,
+    value: Any,
+    default: ExtensionAction,
+    allowed: Optional[frozenset[ExtensionAction]],
+) -> ExtensionAction:
+    if value is None:
+        action = default
+    else:
+        text = str(value).strip().lower()
+        try:
+            action = ExtensionAction(text)
+        except ValueError:
+            choices = ", ".join(item.value for item in ExtensionAction)
+            raise ValueError(
+                f"token_extensions.{field_name} must be one of {choices}, not {value!r}"
+            ) from None
+    if allowed is not None and action not in allowed:
+        choices = ", ".join(item.value for item in allowed)
+        raise ValueError(
+            f"token_extensions.{field_name} must be one of {choices}, not {action.value!r}"
+        )
+    return action
+
+
+def token_extension_rules_from(data: Any) -> TokenExtensionRules:
+    """Build token-mint rules from the `token_extensions` YAML mapping."""
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError("token_extensions must be a mapping")
+    kwargs: dict[str, Any] = {}
+    for name, default, allowed in _ACTION_FIELDS:
+        kwargs[name] = _parse_extension_action(name, data.get(name), default, allowed)
+    try:
+        bps = int(data.get("transfer_fee_max_bps", 100))
+    except (TypeError, ValueError) as e:
+        raise ValueError("token_extensions.transfer_fee_max_bps must be an integer") from e
+    if bps < 0:
+        raise ValueError("token_extensions.transfer_fee_max_bps must be >= 0")
+    allow_raw = data.get("transfer_hook_allowlist") or []
+    if not isinstance(allow_raw, list):
+        raise ValueError("token_extensions.transfer_hook_allowlist must be a list")
+    kwargs["transfer_fee_max_bps"] = bps
+    kwargs["transfer_hook_allowlist"] = {str(item).strip() for item in allow_raw if str(item).strip()}
+    return TokenExtensionRules(**kwargs)
 
 
 def load_policy(path: Path | None = None) -> Policy:
@@ -72,6 +167,7 @@ def load_policy(path: Path | None = None) -> Policy:
         escalate_max_risk=int(swaps.get("escalate_max_risk", 65)),
         min_curve_progress_for_auto=float(swaps.get("min_curve_progress_for_auto", 10)),
         require_human_on_escalate=bool(esc.get("require_human", True)),
+        token_extensions=token_extension_rules_from(raw.get("token_extensions")),
     )
 
 
@@ -81,7 +177,8 @@ def infer_kind(req: CheckRequest) -> IntentKind:
     if req.unsigned_tx:
         return IntentKind.RAW_TX
     text = (req.intent or "").lower()
-    if "swap" in text or req.mint:
+    # "buy" is a swap unless the sentence is already a SOL transfer.
+    if "swap" in text or req.mint or ("buy" in text and "transfer" not in text):
         return IntentKind.SWAP
     if "approve" in text or req.unlimited_approval or req.approve_amount_raw is not None:
         return IntentKind.APPROVE
@@ -112,7 +209,7 @@ def parse_intent_fields(req: CheckRequest) -> CheckRequest:
             if p.lower() == "to" and i + 1 < len(parts) and not data.get("recipient"):
                 data["recipient"] = parts[i + 1].strip(",.")
     # swap 0.2 SOL for MINT
-    elif "swap" in lower:
+    elif "swap" in lower or "buy" in lower:
         data["kind"] = IntentKind.SWAP
         parts = text.split()
         for i, p in enumerate(parts):
@@ -121,9 +218,9 @@ def parse_intent_fields(req: CheckRequest) -> CheckRequest:
                     data["amount_sol"] = float(p)
             except ValueError:
                 pass
-            if p.lower() in ("for", "token") and i + 1 < len(parts) and not data.get("mint"):
+            if p.lower() in ("for", "of", "token") and i + 1 < len(parts) and not data.get("mint"):
                 cand = parts[i + 1].strip(",.")
-                if cand.lower() != "token":
+                if cand.lower() not in ("token", "sol"):
                     data["mint"] = cand
     elif "approve" in lower:
         data["kind"] = IntentKind.APPROVE

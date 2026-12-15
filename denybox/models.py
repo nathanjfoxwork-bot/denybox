@@ -76,6 +76,24 @@ class RugResult(BaseModel):
     error: Optional[str] = None
 
 
+class TokenScreen(BaseModel):
+    """SPL Token / Token-2022 mint screen. Independent of pumpscanner."""
+
+    ran: bool = True
+    mint: Optional[str] = None
+    owner: Optional[str] = None
+    program: Optional[str] = None  # "spl-token" | "token-2022"
+    readable: bool = True
+    extensions: list[str] = Field(default_factory=list)
+    block_reasons: list[str] = Field(default_factory=list)
+    escalate_reasons: list[str] = Field(default_factory=list)
+    warn_reasons: list[str] = Field(default_factory=list)
+    info_reasons: list[str] = Field(default_factory=list)
+    risk_delta: int = 0
+    error: Optional[str] = None
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
 class CheckResult(BaseModel):
     id: str = Field(default_factory=lambda: uuid4().hex[:12])
     ts: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -91,6 +109,7 @@ class CheckResult(BaseModel):
     policy_hits: list[PolicyHit] = Field(default_factory=list)
     simulation: Optional[SimResult] = None
     rug: Optional[RugResult] = None
+    token_screen: Optional[TokenScreen] = None
     pending: bool = False
     human_decision: Optional[str] = None  # APPROVE | DENY after escalate
     human_decided_at: Optional[str] = None
